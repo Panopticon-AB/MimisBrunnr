@@ -1,0 +1,34 @@
+name: local-retrieval-quality
+
+on:
+  pull_request:
+    paths:
+      - "profiles/local-retrieval/**"
+      - "apps/mimir-cli/src/repo-eval.ts"
+      - "packages/domain/src/retrieval/repository-context-packet.ts"
+      - ".github/workflows/local-retrieval-quality.yml"
+  push:
+    branches:
+      - main
+    paths:
+      - "profiles/local-retrieval/**"
+      - "apps/mimir-cli/src/repo-eval.ts"
+      - "packages/domain/src/retrieval/repository-context-packet.ts"
+      - ".github/workflows/local-retrieval-quality.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  local-retrieval-quality:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.24.0"
+      - name: Synthetic local-profile qualification (no workspace install)
+        run: node --test profiles/local-retrieval/test.mjs
