@@ -1,0 +1,210 @@
+import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import test from "node:test";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const build = path.join(here, "build.mjs");
+const hash = (b) => createHash("sha256").update(b).digest("hex");
+const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("GIT_") && k !== "NODE_OPTIONS"));
+const git = (root, ...args) => execFileSync("git", args, { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] }).toString().trim();
+const commit = (root) => git(root, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "synthetic");
+const node = (...args) => execFileSync(process.execPath, args, { env, stdio: ["ignore", "pipe", "pipe"] });
+
+test("standalone artifact, parity and negative boundaries", async (t) => {
+  const temp = await mkdtemp(path.join(await realpath(os.tmpdir()), "mimir-local-fixture-"));
+  t.after(() => rm(temp, { recursive: true, force: true }));
+  const a = path.join(temp, "artifact-a");
+  const b = path.join(temp, "artifact-b");
+  node(build, a);
+  node(build, b);
+  assert.deepEqual((await readdir(a)).sort(), ["cli.mjs", "manifest.json", "repo-eval.mjs", "sbom.cdx.json"]);
+  for (const f of await readdir(a)) assert.deepEqual(await readFile(path.join(a, f)), await readFile(path.join(b, f)));
+  const manifest = JSON.parse(await readFile(path.join(a, "manifest.json"), "utf8"));
+  assert.equal(manifest.externalNpmRuntimeDependencies, 0);
+  assert.equal(manifest.externalNpmBuildDependencies, 0);
+  for (const [file, digest] of Object.entries(manifest.files)) assert.equal(hash(await readFile(path.join(a, file))), digest);
+  assert.deepEqual(JSON.parse(await readFile(path.join(a, "sbom.cdx.json"), "utf8")).components, []);
+  assert.throws(() => node(build, a));
+  const core = await import(pathToFileURL(path.join(a, "repo-eval.mjs")).href);
+  const cli = path.join(a, "cli.mjs");
+  const repo = path.join(temp, "repo");
+  const cache = path.join(temp, "cache");
+  const indexPath = path.join(cache, "index.json");
+  await mkdir(repo);
+  await mkdir(cache, { mode: 0o700 });
+  await mkdir(path.join(repo, "docs"));
+  await writeFile(path.join(repo, "docs", "restore.md"), "# Restore\n\nRestore backups with explicit approval.\n");
+  await writeFile(path.join(repo, "README.md"), "# Overview\n\nRepository context.\n");
+  await writeFile(path.join(repo, ".gitignore"), "ignored.txt\n");
+  git(repo, "init");
+  git(repo, "add", ".");
+  commit(repo);
+  const revision = git(repo, "rev-parse", "HEAD");
+  const run = (command, payload, value, flag = command === "index-repo" ? "--expected-revision" : "--index-sha256") => {
+    const x = spawnSync(process.execPath, [cli, command, "--stdin", flag, value], { env, input: JSON.stringify(payload), encoding: "utf8", timeout: 30000 });
+    assert.equal(x.error, undefined);
+    return { status: x.status, body: JSON.parse(x.stdout) };
+  };
+  const reject = (command, payload, value, error) => {
+    const x = run(command, payload, value);
+    assert.equal(x.status, 1);
+    assert.equal(x.body.ok, false);
+    if (error) assert.equal(x.body.error, error);
+  };
+  const request = { root: repo, include: ["README.md", "docs/restore.md"], outputPath: indexPath };
+  reject("index-repo", request, "0".repeat(40), "REVISION_MISMATCH");
+  reject("index-repo", { ...request, include: ["docs/"] }, revision, "EXACT_ALLOWLIST_REQUIRED");
+  reject("index-repo", { ...request, include: ["docs/*"] }, revision, "EXACT_ALLOWLIST_REQUIRED");
+  reject("index-repo", { ...request, denyPrivateIpPatterns: false }, revision, "PRIVATE_FILTER_REQUIRED");
+  await writeFile(path.join(repo, "ignored.txt"), "synthetic shadow");
+  reject("index-repo", request, revision, "SHADOW_OR_UNTRACKED_INPUT");
+  await rm(path.join(repo, "ignored.txt"));
+  const file = path.join(repo, "README.md");
+  const original = await readFile(file);
+  await writeFile(file, "dirty synthetic text");
+  reject("index-repo", request, revision, "SOURCE_BYTES_MISMATCH");
+  await writeFile(file, original);
+  const other = path.join(temp, "outside.txt");
+  await writeFile(other, "synthetic outside text");
+  await rm(file);
+  await symlink(other, file);
+  reject("index-repo", request, revision);
+  await rm(file);
+  await writeFile(file, original);
+  const docs = path.join(repo, "docs");
+  const moved = path.join(temp, "moved-docs");
+  await rename(docs, moved);
+  await symlink(moved, docs);
+  reject("index-repo", request, revision);
+  await rm(docs);
+  await rename(moved, docs);
+  await symlink(cache, path.join(temp, "alias"));
+  reject("index-repo", { ...request, outputPath: path.join(temp, "alias", "index.json") }, revision);
+  await chmod(cache, 0o755);
+  reject("index-repo", request, revision, "OUTPUT_PARENT_NOT_PRIVATE");
+  await chmod(cache, 0o700);
+  const indexed = run("index-repo", request, revision);
+  assert.equal(indexed.status, 0);
+  assert.equal(indexed.body.fileCount, 2);
+  assert.equal(indexed.body.indexedRevision, revision);
+  const bytes = await readFile(indexPath);
+  const digest = indexed.body.indexSha256;
+  assert.equal(hash(bytes), digest);
+  reject("index-repo", request, revision, "OUTPUT_EXISTS");
+  const directIndex = path.join(cache, "direct.json");
+  const direct = await core.runRepoIndex({ ...request, outputPath: directIndex });
+  const { indexSha256, indexPath: ignored, ...otherFields } = indexed.body;
+  const { indexPath: ignoredDirect, ...directFields } = direct;
+  assert.deepEqual(otherFields, directFields);
+  const x = JSON.parse(bytes), y = JSON.parse(await readFile(directIndex, "utf8"));
+  delete x.createdAt; delete y.createdAt;
+  assert.deepEqual(x, y);
+  const answer = { indexPath, repository: "fixture/panopticon", query: "restore backup approval", rankingProfile: "panopticon",
+    requireSourcePathCitations: true, contextPacketBudget: { maxTokens: 500, maxSources: 2, maxRawExcerpts: 1, maxSummarySentences: 1 } };
+  const result = run("answer-repo", answer, digest);
+  assert.equal(result.status, 0);
+  assert.deepEqual(result.body, await core.runRepoAnswer(answer));
+  assert.equal(result.body.contextPacket.authority, "advisory");
+  assert.equal(result.body.contextPacket.canonical, false);
+  assert.equal(result.body.contextPacket.instructionAuthority, "none");
+  assert.equal(result.body.contextPacket.validationFresh, true);
+  assert.equal(result.body.citations[0].path, "docs/restore.md");
+
+  // Inject the exact Buffer boundaries into the real CLI entrypoint. A pipe
+  // with multiple writes is insufficient: the OS may coalesce those writes.
+  const splitHarness = [
+    'import { readFileSync } from "node:fs";',
+    'import { pathToFileURL } from "node:url";',
+    'const [cli, digest] = process.argv.slice(1);',
+    'const chunks = JSON.parse(readFileSync(0, "utf8")).map((s) => Buffer.from(s, "base64"));',
+    'Object.defineProperty(process, "stdin", { configurable: true, value: {',
+    '  async *[Symbol.asyncIterator]() { for (const chunk of chunks) yield chunk; }',
+    '} });',
+    'process.argv = [process.execPath, cli, "answer-repo", "--stdin", "--index-sha256", digest];',
+    'await import(pathToFileURL(cli).href);'
+  ].join("\n");
+  const runChunks = (chunks) => {
+    const x = spawnSync(process.execPath, ["--input-type=module", "--eval", splitHarness, cli, digest], {
+      env, input: JSON.stringify(chunks.map((chunk) => chunk.toString("base64"))),
+      encoding: "utf8", timeout: 30000
+    });
+    assert.equal(x.error, undefined);
+    return { status: x.status, body: JSON.parse(x.stdout) };
+  };
+  const unicodeAnswer = { ...answer, query: "restore åäö 🧪" };
+  const unicodeBytes = Buffer.from(JSON.stringify(unicodeAnswer), "utf8");
+  const marker = Buffer.from("åäö 🧪", "utf8");
+  const start = unicodeBytes.indexOf(marker);
+  assert.ok(start >= 0);
+  const split = [unicodeBytes.subarray(0, start),
+    ...Array.from(marker, (byte) => Buffer.from([byte])),
+    unicodeBytes.subarray(start + marker.length)];
+  assert.deepEqual(Buffer.concat(split), unicodeBytes);
+  // Reproduce the old decoder's corruption while retaining parseable JSON.
+  assert.notEqual(JSON.parse(split.map((chunk) => chunk.toString("utf8")).join("")).query, unicodeAnswer.query);
+  const expectedUnicode = JSON.parse(JSON.stringify(await core.runRepoAnswer(unicodeAnswer)));
+  const splitResult = runChunks(split);
+  assert.equal(splitResult.status, 0);
+  assert.equal(splitResult.body.contextPacket.query, unicodeAnswer.query);
+  assert.deepEqual(splitResult.body, expectedUnicode);
+  const asciiBytes = Buffer.from(JSON.stringify(answer));
+  assert.deepEqual(runChunks([asciiBytes.subarray(0, 7), asciiBytes.subarray(7)]), result);
+
+  const rawRun = (input) => {
+    const x = spawnSync(process.execPath, [cli, "answer-repo", "--stdin", "--index-sha256", digest], {
+      env, input, encoding: "utf8", timeout: 30000
+    });
+    assert.equal(x.error, undefined);
+    return { status: x.status, body: JSON.parse(x.stdout) };
+  };
+  const invalid = Buffer.concat([unicodeBytes.subarray(0, start), Buffer.from([0xc3, 0x28]),
+    unicodeBytes.subarray(start + marker.length)]);
+  assert.doesNotThrow(() => JSON.parse(invalid.toString("utf8")));
+  const invalidResult = { status: 1, body: { ok: false, error: "REQUEST_INVALID_UTF8" } };
+  assert.deepEqual(rawRun(invalid), invalidResult);
+  assert.deepEqual(runChunks([unicodeBytes, Buffer.from([0xe2]), Buffer.from([0x82])]), invalidResult);
+  assert.deepEqual(rawRun(Buffer.concat([unicodeBytes, Buffer.from([0xf0, 0x9f])])), invalidResult);
+
+  // Padding is JSON whitespace, not query data; the Unicode request remains
+  // below the old code-unit limit even when the real byte limit is exceeded.
+  const limit = 1024 * 1024;
+  const exact = Buffer.concat([unicodeBytes, Buffer.alloc(limit - unicodeBytes.length, 0x20)]);
+  assert.equal(exact.length, limit);
+  assert.deepEqual(rawRun(exact), { status: 0, body: expectedUnicode });
+  const oversized = Buffer.concat([exact, Buffer.from(" ")]);
+  assert.equal(oversized.length, limit + 1);
+  assert.ok(oversized.toString("utf8").length <= limit);
+  assert.deepEqual(rawRun(oversized), { status: 1, body: { ok: false, error: "REQUEST_TOO_LARGE" } });
+  const evaluation = { indexPath, tests: [{ id: "restore", prompt: "restore backups", expectedFiles: ["docs/restore.md"] }] };
+  const evaluated = run("eval-repo", evaluation, digest);
+  assert.equal(evaluated.status, 0);
+  assert.deepEqual(evaluated.body, JSON.parse(JSON.stringify(await core.runRepoEval(evaluation))));
+  reject("answer-repo", answer, "0".repeat(64), "INDEX_DIGEST_MISMATCH");
+  await writeFile(indexPath, Buffer.concat([bytes, Buffer.from(" ")]));
+  reject("answer-repo", answer, digest, "INDEX_DIGEST_MISMATCH");
+  await writeFile(indexPath, bytes);
+  const bad = JSON.parse(bytes);
+  bad.chunks[0].path = "unadmitted.md";
+  const badBytes = Buffer.from(JSON.stringify(bad));
+  await writeFile(indexPath, badBytes);
+  reject("answer-repo", answer, hash(badBytes), "INDEX_CHUNK_INVALID");
+  await writeFile(indexPath, bytes);
+  reject("answer-repo", { ...answer, query: "x".repeat(4000) }, digest, "PACKET_BUDGET_OR_AUTHORITY_INVALID");
+  assert.equal(run("version", {}, digest).status, 1);
+  assert.equal(run("answer-repo", answer, digest, "--wrong-flag").status, 1);
+  await writeFile(file, "# Changed committed text\n");
+  git(repo, "add", "README.md");
+  commit(repo);
+  const stale = run("answer-repo", answer, digest);
+  assert.equal(stale.status, 0);
+  assert.equal(stale.body.contextPacket.validationFresh, false);
+  await rename(repo, path.join(temp, "absent-source"));
+  const unknown = run("answer-repo", answer, digest);
+  assert.equal(unknown.status, 0);
+  assert.equal(unknown.body.contextPacket.validationFresh, "unknown");
+});
