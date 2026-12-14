@@ -117,7 +117,7 @@ test("standalone artifact, parity and negative boundaries", async (t) => {
   const evaluation = { indexPath, tests: [{ id: "restore", prompt: "restore backups", expectedFiles: ["docs/restore.md"] }] };
   const evaluated = run("eval-repo", evaluation, digest);
   assert.equal(evaluated.status, 0);
-  assert.deepEqual(evaluated.body, await core.runRepoEval(evaluation));
+  assert.deepEqual(evaluated.body, JSON.parse(JSON.stringify(await core.runRepoEval(evaluation))));
   reject("answer-repo", answer, "0".repeat(64), "INDEX_DIGEST_MISMATCH");
   await writeFile(indexPath, Buffer.concat([bytes, Buffer.from(" ")]));
   reject("answer-repo", answer, digest, "INDEX_DIGEST_MISMATCH");
