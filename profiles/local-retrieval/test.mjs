@@ -114,6 +114,72 @@ test("standalone artifact, parity and negative boundaries", async (t) => {
   assert.equal(result.body.contextPacket.instructionAuthority, "none");
   assert.equal(result.body.contextPacket.validationFresh, true);
   assert.equal(result.body.citations[0].path, "docs/restore.md");
+
+  // Inject the exact Buffer boundaries into the real CLI entrypoint. A pipe
+  // with multiple writes is insufficient: the OS may coalesce those writes.
+  const splitHarness = [
+    'import { readFileSync } from "node:fs";',
+    'import { pathToFileURL } from "node:url";',
+    'const [cli, digest] = process.argv.slice(1);',
+    'const chunks = JSON.parse(readFileSync(0, "utf8")).map((s) => Buffer.from(s, "base64"));',
+    'Object.defineProperty(process, "stdin", { configurable: true, value: {',
+    '  async *[Symbol.asyncIterator]() { for (const chunk of chunks) yield chunk; }',
+    '} });',
+    'process.argv = [process.execPath, cli, "answer-repo", "--stdin", "--index-sha256", digest];',
+    'await import(pathToFileURL(cli).href);'
+  ].join("\n");
+  const runChunks = (chunks) => {
+    const x = spawnSync(process.execPath, ["--input-type=module", "--eval", splitHarness, cli, digest], {
+      env, input: JSON.stringify(chunks.map((chunk) => chunk.toString("base64"))),
+      encoding: "utf8", timeout: 30000
+    });
+    assert.equal(x.error, undefined);
+    return { status: x.status, body: JSON.parse(x.stdout) };
+  };
+  const unicodeAnswer = { ...answer, query: "restore åäö 🧪" };
+  const unicodeBytes = Buffer.from(JSON.stringify(unicodeAnswer), "utf8");
+  const marker = Buffer.from("åäö 🧪", "utf8");
+  const start = unicodeBytes.indexOf(marker);
+  assert.ok(start >= 0);
+  const split = [unicodeBytes.subarray(0, start),
+    ...Array.from(marker, (byte) => Buffer.from([byte])),
+    unicodeBytes.subarray(start + marker.length)];
+  assert.deepEqual(Buffer.concat(split), unicodeBytes);
+  // Reproduce the old decoder's corruption while retaining parseable JSON.
+  assert.notEqual(JSON.parse(split.map((chunk) => chunk.toString("utf8")).join("")).query, unicodeAnswer.query);
+  const expectedUnicode = JSON.parse(JSON.stringify(await core.runRepoAnswer(unicodeAnswer)));
+  const splitResult = runChunks(split);
+  assert.equal(splitResult.status, 0);
+  assert.equal(splitResult.body.contextPacket.query, unicodeAnswer.query);
+  assert.deepEqual(splitResult.body, expectedUnicode);
+  const asciiBytes = Buffer.from(JSON.stringify(answer));
+  assert.deepEqual(runChunks([asciiBytes.subarray(0, 7), asciiBytes.subarray(7)]), result);
+
+  const rawRun = (input) => {
+    const x = spawnSync(process.execPath, [cli, "answer-repo", "--stdin", "--index-sha256", digest], {
+      env, input, encoding: "utf8", timeout: 30000
+    });
+    assert.equal(x.error, undefined);
+    return { status: x.status, body: JSON.parse(x.stdout) };
+  };
+  const invalid = Buffer.concat([unicodeBytes.subarray(0, start), Buffer.from([0xc3, 0x28]),
+    unicodeBytes.subarray(start + marker.length)]);
+  assert.doesNotThrow(() => JSON.parse(invalid.toString("utf8")));
+  const invalidResult = { status: 1, body: { ok: false, error: "REQUEST_INVALID_UTF8" } };
+  assert.deepEqual(rawRun(invalid), invalidResult);
+  assert.deepEqual(runChunks([unicodeBytes, Buffer.from([0xe2]), Buffer.from([0x82])]), invalidResult);
+  assert.deepEqual(rawRun(Buffer.concat([unicodeBytes, Buffer.from([0xf0, 0x9f])])), invalidResult);
+
+  // Padding is JSON whitespace, not query data; the Unicode request remains
+  // below the old code-unit limit even when the real byte limit is exceeded.
+  const limit = 1024 * 1024;
+  const exact = Buffer.concat([unicodeBytes, Buffer.alloc(limit - unicodeBytes.length, 0x20)]);
+  assert.equal(exact.length, limit);
+  assert.deepEqual(rawRun(exact), { status: 0, body: expectedUnicode });
+  const oversized = Buffer.concat([exact, Buffer.from(" ")]);
+  assert.equal(oversized.length, limit + 1);
+  assert.ok(oversized.toString("utf8").length <= limit);
+  assert.deepEqual(rawRun(oversized), { status: 1, body: { ok: false, error: "REQUEST_TOO_LARGE" } });
   const evaluation = { indexPath, tests: [{ id: "restore", prompt: "restore backups", expectedFiles: ["docs/restore.md"] }] };
   const evaluated = run("eval-repo", evaluation, digest);
   assert.equal(evaluated.status, 0);

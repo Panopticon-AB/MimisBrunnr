@@ -105,10 +105,21 @@ async function main() {
   if (rest.length || stdin !== "--stdin" || !["index-repo", "answer-repo", "eval-repo"].includes(command)) fail("UNSUPPORTED_COMMAND");
   const expectedFlag = command === "index-repo" ? "--expected-revision" : "--index-sha256";
   if (binding !== expectedFlag || !(command === "index-repo" ? /^[a-f0-9]{40}$/ : /^[a-f0-9]{64}$/).test(value ?? "")) fail("SOURCE_BINDING_REQUIRED");
-  let raw = "";
+  const chunks = [];
+  let size = 0;
   for await (const chunk of process.stdin) {
-    raw += chunk.toString();
-    if (raw.length > 1024 * 1024) fail("REQUEST_TOO_LARGE");
+    if (!Buffer.isBuffer(chunk)) fail("REQUEST_INVALID_BYTES");
+    if (chunk.length > 1024 * 1024 - size) fail("REQUEST_TOO_LARGE");
+    if (chunk.length === 0) continue;
+    chunks.push(chunk);
+    size += chunk.length;
+  }
+  let raw;
+  try {
+    // Preserve BOM handling of JSON.parse while rejecting malformed UTF-8.
+    raw = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(Buffer.concat(chunks, size));
+  } catch {
+    fail("REQUEST_INVALID_UTF8");
   }
   const request = JSON.parse(raw);
   if (!isRecord(request)) fail("REQUEST_INVALID");
