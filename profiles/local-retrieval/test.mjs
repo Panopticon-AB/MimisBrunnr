@@ -25,6 +25,7 @@ test("standalone artifact, parity and negative boundaries", async (t) => {
   assert.deepEqual((await readdir(a)).sort(), ["cli.mjs", "manifest.json", "repo-eval.mjs", "sbom.cdx.json"]);
   for (const f of await readdir(a)) assert.deepEqual(await readFile(path.join(a, f)), await readFile(path.join(b, f)));
   const manifest = JSON.parse(await readFile(path.join(a, "manifest.json"), "utf8"));
+  assert.equal(manifest.node, "v24.24.0");
   assert.equal(manifest.externalNpmRuntimeDependencies, 0);
   assert.equal(manifest.externalNpmBuildDependencies, 0);
   for (const [file, digest] of Object.entries(manifest.files)) assert.equal(hash(await readFile(path.join(a, file))), digest);
@@ -169,6 +170,19 @@ test("standalone artifact, parity and negative boundaries", async (t) => {
   assert.deepEqual(rawRun(invalid), invalidResult);
   assert.deepEqual(runChunks([unicodeBytes, Buffer.from([0xe2]), Buffer.from([0x82])]), invalidResult);
   assert.deepEqual(rawRun(Buffer.concat([unicodeBytes, Buffer.from([0xf0, 0x9f])])), invalidResult);
+
+  // Only the exact UTF8 reason code is added; unrelated digit-bearing errors remain sanitized.
+  const digitErrorHarness = splitHarness.replace(
+    'for (const chunk of chunks) yield chunk;',
+    'throw new Error("REQUEST_INVALID_UTF9");'
+  );
+  assert.notEqual(digitErrorHarness, splitHarness);
+  const digitError = spawnSync(process.execPath, ["--input-type=module", "--eval", digitErrorHarness, cli, digest], {
+    env, input: "[]", encoding: "utf8", timeout: 30000
+  });
+  assert.equal(digitError.error, undefined);
+  assert.equal(digitError.status, 1);
+  assert.deepEqual(JSON.parse(digitError.stdout), { ok: false, error: "LOCAL_RETRIEVAL_REJECTED" });
 
   // Padding is JSON whitespace, not query data; the Unicode request remains
   // below the old code-unit limit even when the real byte limit is exceeded.

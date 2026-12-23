@@ -13,7 +13,7 @@ const gitBlob = (b) => createHash("sha1").update("blob " + b.length + "\0").upda
 const inside = (a, b) => { const r = path.relative(a, b); return r === "" || (!r.startsWith(".." + path.sep) && r !== ".." && !path.isAbsolute(r)); };
 
 async function build() {
-  if (process.version !== "v22.24.0") throw new Error("Unqualified Node version");
+  if (process.version !== "v24.24.0") throw new Error("Unqualified Node version");
   if (process.argv.length !== 3 || !path.isAbsolute(process.argv[2])) throw new Error("Supply one absolute new output directory");
   const out = path.resolve(process.argv[2]);
   if (inside(root, out) || await realpath(root) !== root || await realpath(path.dirname(out)) !== path.dirname(out)) {

@@ -96,7 +96,7 @@ async function readIndex(indexPath, digest) {
 }
 
 async function main() {
-  if (process.version !== "v22.24.0" || process.platform === "win32") fail("UNQUALIFIED_RUNTIME");
+  if (process.version !== "v24.24.0" || process.platform === "win32") fail("UNQUALIFIED_RUNTIME");
   if (Object.keys(process.env).some((k) => k.startsWith("GIT_")) || process.env.NODE_OPTIONS) fail("UNSANITIZED_PROCESS_ENV");
   process.env.GIT_OPTIONAL_LOCKS = "0";
   process.env.GIT_NO_LAZY_FETCH = "1";
@@ -163,7 +163,8 @@ try {
   await main();
 } catch (error) {
   // Do not echo arbitrary payloads, local paths, or Git stderr.
-  const code = /^[A-Z_]+$/.test(error?.message ?? "") ? error.message : "LOCAL_RETRIEVAL_REJECTED";
+  const message = error?.message ?? "";
+  const code = message === "REQUEST_INVALID_UTF8" || /^[A-Z_]+$/.test(message) ? message : "LOCAL_RETRIEVAL_REJECTED";
   console.log(JSON.stringify({ ok: false, error: code }));
   process.exitCode = 1;
 }
