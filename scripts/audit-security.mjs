@@ -9,7 +9,7 @@ export const ALLOWED_AUDIT_ADVISORIES = [
     moduleName: "uuid",
     severity: "moderate",
     allowedPathPatterns: [
-      /^packages__infrastructure>@voltagent\/core>uuid$/u,
+      /^(packages__infrastructure|vendor__codex-claude-voltagent-client)>@voltagent\/core>uuid$/u,
       /^(packages\/infrastructure|vendor\/codex-claude-voltagent-client)>@voltagent\/core@2\.10\.\d+>uuid@9\.0\.1$/u,
       /^apps\/mimir-(api|cli|control-mcp|mcp|toolbox-mcp)>@mimir\/infrastructure@[^>]+>@voltagent\/core@2\.10\.\d+>uuid@9\.0\.1$/u
     ],
