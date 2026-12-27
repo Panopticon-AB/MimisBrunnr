@@ -1137,7 +1137,8 @@ function summarizeChunk(chunk: ScoredChunk, query: string): string {
   const room = EXCERPT_LENGTH - lead.length - ELLIPSIS.length;
 
   // Words of the question decide; expansion terms from the ranking only break ties.
-  const questionWords = new Set(normalizeSearchText(query).split(/\s+/)
+  // Lower-cased like the text, which keeps its accents: normalizeSearchText would not.
+  const questionWords = new Set(query.toLowerCase().split(/\s+/)
     .map((word) => word.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, ""))
     .filter((word) => word.length >= 3));
   const headingWords = ` ${heading.toLowerCase().split(/[^\p{L}\p{N}]+/u).join(" ")} `;

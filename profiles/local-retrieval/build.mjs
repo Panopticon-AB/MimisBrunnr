@@ -21,7 +21,7 @@ async function build() {
   }
   const ts = await readFile(path.join(root, source));
   const types = await readFile(path.join(root, contract));
-  if (gitBlob(ts) !== "633153d7200372c9a9a88f62915a68fdb06d70d9" || gitBlob(types) !== "29b913797bf7c523d8872acf831868c90222ef2e") {
+  if (gitBlob(ts) !== "d707373a7ca4cf535469ad07f00f25b1dc40b2aa" || gitBlob(types) !== "29b913797bf7c523d8872acf831868c90222ef2e") {
     throw new Error("Reviewed retrieval source or type contract changed; requalification required");
   }
   // The reviewed TS file has only the five built-in runtime imports and one

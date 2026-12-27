@@ -295,6 +295,11 @@ test("excerpts show the part of a section that matches the question", async (t) 
   const expanded = await answerFor("expanded", `# Notes\n\n${zebra} ${filler}See backup-policy for all backups. ${filler}`,
     "When does the zebra backup run");
   assert.ok(expanded.includes(zebra), expanded);
+  // Accented words of the question are found in the text.
+  const restore = "\u00c5terst\u00e4llning g\u00f6rs klockan tolv.";
+  const accented = await answerFor("accented", `# Notes\n\n${restore} ${filler}Zebra finns. ${filler}`,
+    "N\u00e4r g\u00f6rs \u00e5terst\u00e4llning f\u00f6r zebra");
+  assert.ok(accented.includes(restore), accented);
   // The opening is measured as long as it is shown: here owls ends at character 316.
   const short = "# Pets\n\ncat ";
   const edge = `${short}${"z ".repeat(200)}`.slice(0, 313) + "owls ";
