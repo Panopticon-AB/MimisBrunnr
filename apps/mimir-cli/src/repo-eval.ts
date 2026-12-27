@@ -593,7 +593,7 @@ function answerFromIndex(index: RepoIndex, request: RepoAnswerPayload): {
       ? `Found ${selected.length} repo source chunk(s) for '${request.query}'.`
       : `No repo source chunks found for '${request.query}'.`,
     findings: selected.map((chunk) => ({
-      text: summarizeChunk(chunk),
+      text: summarizeChunk(chunk, request.query),
       citations: [formatCitation(chunk)]
     })),
     citations,
@@ -647,7 +647,7 @@ function compileRepositoryContextPacket(
       path: chunk.path,
       headingPath: chunk.headingPath,
       chunkId: chunk.id,
-      ...(index < excerptLimit ? { excerpt: summarizeChunk(chunk) } : {})
+      ...(index < excerptLimit ? { excerpt: summarizeChunk(chunk, request.query) } : {})
     }));
     const uncertainties = missingRequiredLiterals.length > 0
       ? [`Required literal term(s) were not grounded: ${missingRequiredLiterals.join(", ")}.`]
@@ -1107,68 +1107,107 @@ function selectDiverseChunks(chunks: ScoredChunk[], maxSources: number): ScoredC
 
 const EXCERPT_LENGTH = 320;
 const ELLIPSIS = "...";
+const MAX_EXCERPT_HEADING = 120;
 
-function summarizeChunk(chunk: ScoredChunk): string {
+interface ExcerptHit {
+  term: string;
+  at: number;
+  end: number;
+}
+
+/**
+ * Returns a short section whole. For a longer one, shows its opening, or its
+ * heading and a later part when that part covers more of the question.
+ */
+function summarizeChunk(chunk: ScoredChunk, query: string): string {
   const normalized = chunk.text.replace(/\s+/g, " ").trim();
   if (normalized.length <= EXCERPT_LENGTH) {
     return normalized;
   }
-  const start = findExcerptStart(normalized, chunk);
-  const lead = start > 0 ? ELLIPSIS : "";
-  const room = EXCERPT_LENGTH - lead.length;
-  return normalized.length - start <= room
-    ? `${lead}${normalized.slice(start)}`
-    : `${lead}${normalized.slice(start, start + room - ELLIPSIS.length)}${ELLIPSIS}`;
+  const openingRoom = EXCERPT_LENGTH - ELLIPSIS.length;
+  const opening = `${normalized.slice(0, openingRoom)}${ELLIPSIS}`;
+  const lower = normalized.toLowerCase();
+  if (lower.length !== normalized.length) {
+    return opening;
+  }
+
+  const firstLine = chunk.text.trimStart().split("\n", 1)[0].replace(/\s+/g, " ").trim();
+  const heading = /^#{1,6} /.test(firstLine) && firstLine.length <= MAX_EXCERPT_HEADING ? firstLine : "";
+  const lead = heading ? `${heading} ${ELLIPSIS}` : ELLIPSIS;
+  const room = EXCERPT_LENGTH - lead.length - ELLIPSIS.length;
+
+  // Words of the question decide; expansion terms from the ranking only break ties.
+  const questionWords = new Set(normalizeSearchText(query).split(/\s+/)
+    .map((word) => word.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, ""))
+    .filter((word) => word.length >= 3));
+  const headingWords = ` ${heading.toLowerCase().split(/[^\p{L}\p{N}]+/u).join(" ")} `;
+  const hits = [...new Set([...questionWords, ...chunk.matchedTerms])]
+    .filter((term) => term.length <= room && !headingWords.includes(` ${term} `))
+    .flatMap((term) => termPositions(lower, term, heading.length)
+      .map((at): ExcerptHit => ({ term, at, end: at + term.length })));
+  const window = findBestWindow(hits, questionWords, openingRoom, room);
+  if (!window) {
+    return opening;
+  }
+
+  // Center the matches, then move forward to a word start before the first one.
+  const centered = window.from - Math.floor((room - (window.end - window.from)) / 2);
+  const start = Math.max(heading.length, Math.min(centered, normalized.length - room));
+  const boundary = normalized.indexOf(" ", start - 1) + 1;
+  const from = boundary > 0 && boundary <= window.from ? boundary : start;
+  const tail = from + room < normalized.length ? ELLIPSIS : "";
+  return `${lead}${normalized.slice(from, from + room)}${tail}`;
 }
 
-/**
- * Finds where the excerpt covers most of the matched query terms, weighted as in
- * scoreChunk. The opening wins ties. Terms in the heading path do not count,
- * because the heading path is delivered next to the excerpt.
- */
-function findExcerptStart(text: string, chunk: ScoredChunk): number {
-  const lower = text.toLowerCase();
-  if (lower.length !== text.length) {
-    return 0;
-  }
-  const headings = chunk.headingPath.join(" ").toLowerCase();
-  const hits = chunk.matchedTerms
-    .filter((term) => !headings.includes(term))
-    .flatMap((term) => termPositions(lower, term).map((at) => ({ term, at, end: at + term.length })))
-    .sort((left, right) => left.at - right.at);
-  const room = EXCERPT_LENGTH - 2 * ELLIPSIS.length;
-  const cover = (from: number) => {
-    const covered = hits.filter((hit) => hit.at >= from && hit.end <= from + room);
-    const terms = [...new Set(covered.map((hit) => hit.term))];
-    return {
-      weight: terms.reduce((sum, term) => sum + Math.min(term.length, 18), 0),
-      end: Math.max(from, ...covered.map((hit) => hit.end))
-    };
+/** The first window that covers more than the opening does, or undefined. */
+function findBestWindow(
+  hits: ExcerptHit[],
+  questionWords: Set<string>,
+  openingRoom: number,
+  room: number
+): { from: number; end: number } | undefined {
+  const covers = (terms: Iterable<string>) => {
+    const total = { question: 0, other: 0 };
+    for (const term of terms) {
+      total[questionWords.has(term) ? "question" : "other"] += Math.min(term.length, 18);
+    }
+    return total;
   };
-
-  let best = { from: 0, ...cover(0) };
-  for (const from of new Set(hits.map((hit) => hit.at))) {
-    const candidate = cover(from);
-    if (candidate.weight > best.weight) {
-      best = { from, ...candidate };
+  const byStart = [...hits].sort((left, right) => left.at - right.at);
+  const byEnd = [...hits].sort((left, right) => left.end - right.end);
+  let best = covers(new Set(hits.filter((hit) => hit.end <= openingRoom).map((hit) => hit.term)));
+  let bestEnd: number | undefined;
+  const inside = new Map<string, number>();
+  let leaving = 0;
+  for (const hit of byEnd) {
+    inside.set(hit.term, (inside.get(hit.term) ?? 0) + 1);
+    for (; byStart[leaving].at < hit.end - room; leaving += 1) {
+      const { term } = byStart[leaving];
+      const left = (inside.get(term) ?? 0) - 1;
+      if (left > 0) {
+        inside.set(term, left);
+      } else {
+        inside.delete(term);
+      }
+    }
+    const current = covers(inside.keys());
+    if (current.question > best.question ||
+        (current.question === best.question && current.other > best.other)) {
+      best = current;
+      bestEnd = hit.end;
     }
   }
-  if (best.from === 0) {
-    return 0;
+  if (bestEnd === undefined) {
+    return undefined;
   }
-  // Center the matches, then move forward to a word start before the first one.
-  const centered = Math.max(0, best.from - Math.floor((room - (best.end - best.from)) / 2));
-  const start = Math.min(centered, text.length - room);
-  if (start <= 0) {
-    return 0;
-  }
-  const boundary = text.indexOf(" ", start - 1) + 1;
-  return boundary > 0 && boundary <= best.from ? boundary : start;
+  const end = bestEnd;
+  const first = byStart.find((hit) => hit.at >= end - room && hit.end <= end);
+  return { from: first?.at ?? end, end };
 }
 
-function termPositions(text: string, term: string): number[] {
+function termPositions(text: string, term: string, from: number): number[] {
   const positions: number[] = [];
-  for (let at = text.indexOf(term); at !== -1; at = text.indexOf(term, at + term.length)) {
+  for (let at = text.indexOf(term, from); at !== -1; at = text.indexOf(term, at + term.length)) {
     positions.push(at);
   }
   return positions;

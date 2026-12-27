@@ -257,9 +257,8 @@ test("excerpts show the part of a section that matches the question", async (t) 
   const artifact = path.join(temp, "artifact");
   node(build, artifact);
   const core = await import(pathToFileURL(path.join(artifact, "repo-eval.mjs")).href);
-  const query = "Which harbour policy covers cranes at night?";
   const filler = "Filler text about nothing at all. ".repeat(30);
-  const answerFor = async (name, text) => {
+  const answerFor = async (name, text, query = "Which harbour policy covers cranes?") => {
     const repo = path.join(temp, name);
     await mkdir(repo);
     await writeFile(path.join(repo, "harbour.md"), text);
@@ -285,11 +284,25 @@ test("excerpts show the part of a section that matches the question", async (t) 
   assert.ok(opening.startsWith(`# Harbour policy ${rule}`) && opening.endsWith("..."));
   const unmatched = await answerFor("heading-only", `${heading}${filler}`);
   assert.ok(unmatched.startsWith("# Harbour policy Filler") && unmatched.endsWith("..."));
-  // The heading already travels in headingPath, so it cannot hold the excerpt back.
+  // Otherwise the heading stays, followed by the part with the question's words.
+  const lead = "# Harbour policy ...";
   const middle = await answerFor("middle", `${heading}${filler}${rule} ${filler}`);
-  assert.ok(middle.includes(rule) && middle.startsWith("...") && middle.endsWith("..."), middle);
+  assert.ok(middle.startsWith(lead) && middle.includes(rule) && middle.endsWith("..."), middle);
   const last = await answerFor("last", `${heading}${filler}${rule}\n`);
-  assert.ok(last.startsWith("...") && last.endsWith(rule), last);
+  assert.ok(last.startsWith(lead) && last.endsWith(rule), last);
+  // Expansion terms such as backup-policy never outweigh the question's own words.
+  const zebra = "The zebra backup does run at noon.";
+  const expanded = await answerFor("expanded", `# Notes\n\n${zebra} ${filler}See backup-policy for all backups. ${filler}`,
+    "When does the zebra backup run");
+  assert.ok(expanded.includes(zebra), expanded);
+  // The opening is measured as long as it is shown: here owls ends at character 316.
+  const short = "# Pets\n\ncat ";
+  const edge = `${short}${"z ".repeat(200)}`.slice(0, 313) + "owls ";
+  const opened = await answerFor("edge", `${edge}${"z ".repeat(200)}lions ${"z ".repeat(200)}`, "cat owls lions");
+  assert.ok(opened.includes("cat") && opened.includes("owls"), opened);
+  // Only whole words in the heading count as shown.
+  const partial = await answerFor("partial", `# Categories\n\n${filler}One cat sleeps. ${filler}`, "sleepy cat");
+  assert.ok(partial.startsWith("# Categories ...") && partial.includes("One cat sleeps."), partial);
   // Lower-casing can change the length of a text; the opening is the safe choice.
   const shifted = await answerFor("shifted", `${heading}${"\u0130 ".repeat(200)}${rule}\n`);
   assert.ok(shifted.startsWith("# Harbour policy \u0130"), shifted);
