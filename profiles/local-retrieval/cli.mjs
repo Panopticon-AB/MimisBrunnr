@@ -7,7 +7,8 @@ import { runRepoIndex, runRepoAnswer, runRepoEval } from "./repo-eval.mjs";
 const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const fail = (code) => { throw new Error(code); };
 const isRecord = (x) => x !== null && typeof x === "object" && !Array.isArray(x);
-const absolute = (x) => typeof x === "string" && path.isAbsolute(x) && path.resolve(x) === x;
+// The shared code trims paths, so a padded path would name a different file there.
+const absolute = (x) => typeof x === "string" && x.trim() === x && path.isAbsolute(x) && path.resolve(x) === x;
 const inside = (a, b) => { const r = path.relative(a, b); return r === "" || (!r.startsWith(".." + path.sep) && r !== ".." && !path.isAbsolute(r)); };
 const safeRepoPath = (x) => typeof x === "string" && /^[\x20-\x7e]+$/.test(x) &&
   x.trim() === x && !/[\\*?[\]"]/.test(x) &&
@@ -100,6 +101,10 @@ async function main() {
   if (Object.keys(process.env).some((k) => k.startsWith("GIT_")) || process.env.NODE_OPTIONS) fail("UNSANITIZED_PROCESS_ENV");
   process.env.GIT_OPTIONAL_LOCKS = "0";
   process.env.GIT_NO_LAZY_FETCH = "1";
+  // core.fsmonitor in repository or user config would start another program.
+  process.env.GIT_CONFIG_COUNT = "1";
+  process.env.GIT_CONFIG_KEY_0 = "core.fsmonitor";
+  process.env.GIT_CONFIG_VALUE_0 = "false";
   process.umask(0o077);
   const [command, stdin, binding, value, ...rest] = process.argv.slice(2);
   if (rest.length || stdin !== "--stdin" || !["index-repo", "answer-repo", "eval-repo"].includes(command)) fail("UNSUPPORTED_COMMAND");
@@ -138,7 +143,9 @@ async function main() {
     }
     // Exact corpus parity, including excluded files, is checked externally
     // against the pre-screened suite; this checks every emitted file.
-    console.log(JSON.stringify({ ...result, indexSha256: digest }));
+    const emitted = new Set(index.files.map((f) => f.path));
+    const omittedFiles = [...expectedFiles.keys()].filter((name) => !emitted.has(name));
+    console.log(JSON.stringify({ ...result, indexSha256: digest, omittedFiles }));
     return;
   }
   // Digest is from trusted operator custody, never the untrusted index itself.

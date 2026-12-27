@@ -89,7 +89,19 @@ test("standalone artifact, parity and negative boundaries", async (t) => {
   await chmod(cache, 0o755);
   reject("index-repo", request, revision, "OUTPUT_PARENT_NOT_PRIVATE");
   await chmod(cache, 0o700);
+  reject("index-repo", { ...request, outputPath: indexPath + " " }, revision, "PATH_NOT_REAL");
+  // Repository configuration must not be able to start another program.
+  const started = path.join(temp, "fsmonitor-started");
+  const monitor = path.join(temp, "fsmonitor.sh");
+  await writeFile(monitor, `#!/bin/sh\necho started >> "${started}"\nexit 1\n`);
+  await chmod(monitor, 0o700);
+  git(repo, "config", "core.fsmonitor", monitor);
+  git(repo, "ls-files", "--others");
+  assert.ok((await readdir(temp)).includes("fsmonitor-started"), "fixture must start without the profile");
+  await rm(started);
   const indexed = run("index-repo", request, revision);
+  assert.ok(!(await readdir(temp)).includes("fsmonitor-started"));
+  git(repo, "config", "--unset", "core.fsmonitor");
   assert.equal(indexed.status, 0);
   assert.equal(indexed.body.fileCount, 2);
   assert.equal(indexed.body.indexedRevision, revision);
@@ -99,7 +111,8 @@ test("standalone artifact, parity and negative boundaries", async (t) => {
   reject("index-repo", request, revision, "OUTPUT_EXISTS");
   const directIndex = path.join(cache, "direct.json");
   const direct = await core.runRepoIndex({ ...request, outputPath: directIndex });
-  const { indexSha256, indexPath: ignored, ...otherFields } = indexed.body;
+  const { indexSha256, indexPath: ignored, omittedFiles, ...otherFields } = indexed.body;
+  assert.deepEqual(omittedFiles, []);
   const { indexPath: ignoredDirect, ...directFields } = direct;
   assert.deepEqual(otherFields, directFields);
   const x = JSON.parse(bytes), y = JSON.parse(await readFile(directIndex, "utf8"));
@@ -199,6 +212,11 @@ test("standalone artifact, parity and negative boundaries", async (t) => {
   assert.equal(evaluated.status, 0);
   assert.deepEqual(evaluated.body, JSON.parse(JSON.stringify(await core.runRepoEval(evaluation))));
   reject("answer-repo", answer, "0".repeat(64), "INDEX_DIGEST_MISMATCH");
+  // The digest must be checked on the same file that is read.
+  await writeFile(indexPath + " ", bytes, { mode: 0o600 });
+  reject("answer-repo", { ...answer, indexPath: indexPath + " " }, digest, "PATH_NOT_REAL");
+  reject("eval-repo", { ...evaluation, indexPath: indexPath + " " }, digest, "PATH_NOT_REAL");
+  await rm(indexPath + " ");
   await writeFile(indexPath, Buffer.concat([bytes, Buffer.from(" ")]));
   reject("answer-repo", answer, digest, "INDEX_DIGEST_MISMATCH");
   await writeFile(indexPath, bytes);
@@ -212,8 +230,18 @@ test("standalone artifact, parity and negative boundaries", async (t) => {
   assert.equal(run("version", {}, digest).status, 1);
   assert.equal(run("answer-repo", answer, digest, "--wrong-flag").status, 1);
   await writeFile(file, "# Changed committed text\n");
-  git(repo, "add", "README.md");
+  await mkdir(path.join(repo, "secrets"));
+  await writeFile(path.join(repo, "secrets", "x.md"), "synthetic excluded text\n");
+  await writeFile(path.join(repo, "docs", "undeclared.md"), "synthetic undeclared marker\n");
+  git(repo, "add", ".");
   commit(repo);
+  // Built-in exclusions are reported, and undeclared text never reaches the index.
+  const secondPath = path.join(cache, "second.json");
+  const second = run("index-repo", { ...request, include: [...request.include, "secrets/x.md"], outputPath: secondPath },
+    git(repo, "rev-parse", "HEAD"));
+  assert.equal(second.status, 0);
+  assert.deepEqual(second.body.omittedFiles, ["secrets/x.md"]);
+  assert.doesNotMatch(await readFile(secondPath, "utf8"), /undeclared|synthetic excluded/);
   const stale = run("answer-repo", answer, digest);
   assert.equal(stale.status, 0);
   assert.equal(stale.body.contextPacket.validationFresh, false);
