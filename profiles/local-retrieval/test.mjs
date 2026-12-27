@@ -250,3 +250,68 @@ test("standalone artifact, parity and negative boundaries", async (t) => {
   assert.equal(unknown.status, 0);
   assert.equal(unknown.body.contextPacket.validationFresh, "unknown");
 });
+
+test("excerpts show the part of a section that matches the question", async (t) => {
+  const temp = await mkdtemp(path.join(await realpath(os.tmpdir()), "mimir-excerpt-fixture-"));
+  t.after(() => rm(temp, { recursive: true, force: true }));
+  const artifact = path.join(temp, "artifact");
+  node(build, artifact);
+  const core = await import(pathToFileURL(path.join(artifact, "repo-eval.mjs")).href);
+  const filler = "Filler text about nothing at all. ".repeat(30);
+  const answerFor = async (name, text, query = "Which harbour policy covers cranes?") => {
+    const repo = path.join(temp, name);
+    await mkdir(repo);
+    await writeFile(path.join(repo, "harbour.md"), text);
+    git(repo, "init");
+    git(repo, "add", ".");
+    commit(repo);
+    const indexPath = path.join(temp, `${name}.json`);
+    await core.runRepoIndex({ root: repo, include: ["harbour.md"], outputPath: indexPath });
+    const answer = await core.runRepoAnswer({ indexPath, repository: "fixture/harbour", query,
+      contextPacketBudget: { maxTokens: 500, maxSources: 1, maxRawExcerpts: 1, maxSummarySentences: 1 } });
+    const excerpt = answer.contextPacket.evidence[0].excerpt;
+    assert.equal(answer.findings[0].text, excerpt);
+    assert.ok(excerpt.length <= 320, `${name}: ${excerpt.length}`);
+    return excerpt;
+  };
+  const rule = "Cranes need a lantern permit.";
+  const heading = "# Harbour policy\n\n";
+
+  // A section that fits is returned whole.
+  assert.equal(await answerFor("short", `${heading}${rule}\n`), `# Harbour policy ${rule}`);
+  // The opening is kept when nothing later matches more of the question.
+  const opening = await answerFor("opening", `${heading}${rule} ${filler}`);
+  assert.ok(opening.startsWith(`# Harbour policy ${rule}`) && opening.endsWith("..."));
+  const unmatched = await answerFor("heading-only", `${heading}${filler}`);
+  assert.ok(unmatched.startsWith("# Harbour policy Filler") && unmatched.endsWith("..."));
+  // Otherwise the heading stays, followed by the part with the question's words.
+  const lead = "# Harbour policy ...";
+  const middle = await answerFor("middle", `${heading}${filler}${rule} ${filler}`);
+  assert.ok(middle.startsWith(lead) && middle.includes(rule) && middle.endsWith("..."), middle);
+  const last = await answerFor("last", `${heading}${filler}${rule}\n`);
+  assert.ok(last.startsWith(lead) && last.endsWith(rule), last);
+  // Expansion terms such as backup-policy never outweigh the question's own words.
+  const zebra = "The zebra backup does run at noon.";
+  const expanded = await answerFor("expanded", `# Notes\n\n${zebra} ${filler}See backup-policy for all backups. ${filler}`,
+    "When does the zebra backup run");
+  assert.ok(expanded.includes(zebra), expanded);
+  // Accented words of the question are found in the text.
+  const restore = "\u00c5terst\u00e4llning g\u00f6rs klockan tolv.";
+  const accented = await answerFor("accented", `# Notes\n\n${restore} ${filler}Zebra finns. ${filler}`,
+    "N\u00e4r g\u00f6rs \u00e5terst\u00e4llning f\u00f6r zebra");
+  assert.ok(accented.includes(restore), accented);
+  // The opening is measured as long as it is shown: here owls ends at character 316.
+  const short = "# Pets\n\ncat ";
+  const edge = `${short}${"z ".repeat(200)}`.slice(0, 313) + "owls ";
+  const opened = await answerFor("edge", `${edge}${"z ".repeat(200)}lions ${"z ".repeat(200)}`, "cat owls lions");
+  assert.ok(opened.includes("cat") && opened.includes("owls"), opened);
+  // Only whole words in the heading count as shown.
+  const partial = await answerFor("partial", `# Categories\n\n${filler}One cat sleeps. ${filler}`, "sleepy cat");
+  assert.ok(partial.startsWith("# Categories ...") && partial.includes("One cat sleeps."), partial);
+  // Lower-casing can change the length of a text; the opening is the safe choice.
+  const shifted = await answerFor("shifted", `${heading}${"\u0130 ".repeat(200)}${rule}\n`);
+  assert.ok(shifted.startsWith("# Harbour policy \u0130"), shifted);
+  // A long word without a boundary still gives a bounded excerpt with the match.
+  const unbroken = await answerFor("unbroken", `${heading}${"x".repeat(900)}cranes${"y".repeat(900)}\n`);
+  assert.ok(unbroken.includes("cranes"), unbroken);
+});
