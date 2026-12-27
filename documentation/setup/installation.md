@@ -15,7 +15,8 @@ see [`windows-installer.md`](./windows-installer.md).
 Required:
 
 - Node `>=22.0.0`
-- `pnpm@10.7.0` through Corepack
+- `pnpm@11.29.1` through Corepack
+- Linux CI qualification uses Node `22.24.0`; this is not workstation admission.
 
 Optional, depending on what you need to run:
 
@@ -28,7 +29,7 @@ Optional, depending on what you need to run:
 
 ```bash
 corepack enable
-corepack pnpm install
+corepack pnpm install --frozen-lockfile
 corepack pnpm build
 ```
 

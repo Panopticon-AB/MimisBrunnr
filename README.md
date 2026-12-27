@@ -77,7 +77,7 @@ See `documentation/architecture/overview.md` for the package-level map and `docu
 ### Required
 
 - Node `>=22.0.0`
-- `pnpm@10.7.0`
+- `pnpm@11.29.1`
 
 ### Optional, depending on what you want to run
 
@@ -104,7 +104,7 @@ python -m pip install fastmcp httpx pytest
 
 ```bash
 corepack enable
-corepack pnpm install
+corepack pnpm install --frozen-lockfile
 corepack pnpm build
 ```
 
