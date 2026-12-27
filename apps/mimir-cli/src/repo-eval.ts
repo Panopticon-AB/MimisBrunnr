@@ -1105,9 +1105,73 @@ function selectDiverseChunks(chunks: ScoredChunk[], maxSources: number): ScoredC
   return selected;
 }
 
-function summarizeChunk(chunk: RepoIndexedChunk): string {
+const EXCERPT_LENGTH = 320;
+const ELLIPSIS = "...";
+
+function summarizeChunk(chunk: ScoredChunk): string {
   const normalized = chunk.text.replace(/\s+/g, " ").trim();
-  return normalized.length <= 320 ? normalized : `${normalized.slice(0, 317)}...`;
+  if (normalized.length <= EXCERPT_LENGTH) {
+    return normalized;
+  }
+  const start = findExcerptStart(normalized, chunk);
+  const lead = start > 0 ? ELLIPSIS : "";
+  const room = EXCERPT_LENGTH - lead.length;
+  return normalized.length - start <= room
+    ? `${lead}${normalized.slice(start)}`
+    : `${lead}${normalized.slice(start, start + room - ELLIPSIS.length)}${ELLIPSIS}`;
+}
+
+/**
+ * Finds where the excerpt covers most of the matched query terms, weighted as in
+ * scoreChunk. The opening wins ties. Terms in the heading path do not count,
+ * because the heading path is delivered next to the excerpt.
+ */
+function findExcerptStart(text: string, chunk: ScoredChunk): number {
+  const lower = text.toLowerCase();
+  if (lower.length !== text.length) {
+    return 0;
+  }
+  const headings = chunk.headingPath.join(" ").toLowerCase();
+  const hits = chunk.matchedTerms
+    .filter((term) => !headings.includes(term))
+    .flatMap((term) => termPositions(lower, term).map((at) => ({ term, at, end: at + term.length })))
+    .sort((left, right) => left.at - right.at);
+  const room = EXCERPT_LENGTH - 2 * ELLIPSIS.length;
+  const cover = (from: number) => {
+    const covered = hits.filter((hit) => hit.at >= from && hit.end <= from + room);
+    const terms = [...new Set(covered.map((hit) => hit.term))];
+    return {
+      weight: terms.reduce((sum, term) => sum + Math.min(term.length, 18), 0),
+      end: Math.max(from, ...covered.map((hit) => hit.end))
+    };
+  };
+
+  let best = { from: 0, ...cover(0) };
+  for (const from of new Set(hits.map((hit) => hit.at))) {
+    const candidate = cover(from);
+    if (candidate.weight > best.weight) {
+      best = { from, ...candidate };
+    }
+  }
+  if (best.from === 0) {
+    return 0;
+  }
+  // Center the matches, then move forward to a word start before the first one.
+  const centered = Math.max(0, best.from - Math.floor((room - (best.end - best.from)) / 2));
+  const start = Math.min(centered, text.length - room);
+  if (start <= 0) {
+    return 0;
+  }
+  const boundary = text.indexOf(" ", start - 1) + 1;
+  return boundary > 0 && boundary <= best.from ? boundary : start;
+}
+
+function termPositions(text: string, term: string): number[] {
+  const positions: number[] = [];
+  for (let at = text.indexOf(term); at !== -1; at = text.indexOf(term, at + term.length)) {
+    positions.push(at);
+  }
+  return positions;
 }
 
 function formatCitation(chunk: RepoIndexedChunk): string {
