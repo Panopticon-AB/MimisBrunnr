@@ -1091,16 +1091,29 @@ function normalizeScoreBreakdown(breakdown: RepoScoreBreakdown): RepoScoreBreakd
 
 function selectDiverseChunks(chunks: ScoredChunk[], maxSources: number): ScoredChunk[] {
   const selected: ScoredChunk[] = [];
-  const seenPaths = new Set<string>();
+  const bestByPath = new Map<string, ScoredChunk>();
   for (const chunk of chunks) {
     if (selected.length >= maxSources) {
       break;
     }
-    if (seenPaths.has(chunk.path)) {
+    if (bestByPath.has(chunk.path)) {
       continue;
     }
     selected.push(chunk);
-    seenPaths.add(chunk.path);
+    bestByPath.set(chunk.path, chunk);
+  }
+
+  // Keep the first pass diverse. Spare capacity can preserve equally ranked
+  // evidence from a different section of a file without displacing other files.
+  for (const chunk of chunks) {
+    if (selected.length >= maxSources) {
+      break;
+    }
+    const best = bestByPath.get(chunk.path);
+    if (best && chunk.id !== best.id && chunk.score === best.score &&
+        chunk.matchedTerms.length > 0) {
+      selected.push(chunk);
+    }
   }
   return selected;
 }
@@ -1136,13 +1149,22 @@ function summarizeChunk(chunk: ScoredChunk, query: string): string {
   const lead = heading ? `${heading} ${ELLIPSIS}` : ELLIPSIS;
   const room = EXCERPT_LENGTH - lead.length - ELLIPSIS.length;
 
-  // Words of the question decide; expansion terms from the ranking only break ties.
-  // Lower-cased like the text, which keeps its accents: normalizeSearchText would not.
-  const questionWords = new Set(query.toLowerCase().split(/\s+/)
+  // Content words of the question decide; common question words and ranking
+  // expansions break ties. Keep all words as a fallback for very short queries.
+  // Lower-cased like the text, which keeps its accents.
+  const allQuestionWords = new Set(query.toLowerCase().split(/\s+/)
     .map((word) => word.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, ""))
     .filter((word) => word.length >= 3));
+  const commonWords = new Set([
+    "which", "what", "where", "when", "how", "why", "who", "the", "and",
+    "does", "did", "say", "says", "about", "for", "that", "this",
+    "vilken", "vilket", "vilka", "vad", "var", "när", "hur", "varför",
+    "och", "för", "som", "att", "säger", "det", "den"
+  ]);
+  const contentWords = new Set([...allQuestionWords].filter((word) => !commonWords.has(word)));
+  const questionWords = contentWords.size > 0 ? contentWords : allQuestionWords;
   const headingWords = ` ${heading.toLowerCase().split(/[^\p{L}\p{N}]+/u).join(" ")} `;
-  const hits = [...new Set([...questionWords, ...chunk.matchedTerms])]
+  const hits = [...new Set([...allQuestionWords, ...chunk.matchedTerms])]
     .filter((term) => term.length <= room && !headingWords.includes(` ${term} `))
     .flatMap((term) => termPositions(lower, term, heading.length)
       .map((at): ExcerptHit => ({ term, at, end: at + term.length })));
