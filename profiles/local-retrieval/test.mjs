@@ -315,3 +315,65 @@ test("excerpts show the part of a section that matches the question", async (t) 
   const unbroken = await answerFor("unbroken", `${heading}${"x".repeat(900)}cranes${"y".repeat(900)}\n`);
   assert.ok(unbroken.includes("cranes"), unbroken);
 });
+
+test("retrieval regressions: section selection and excerpt coverage", async (t) => {
+  const temp = await mkdtemp(path.join(await realpath(os.tmpdir()), "mimir-retrieval-regression-"));
+  t.after(() => rm(temp, { recursive: true, force: true }));
+  const artifact = path.join(temp, "artifact");
+  node(build, artifact);
+  const core = await import(pathToFileURL(path.join(artifact, "repo-eval.mjs")).href);
+  const file = "exhibition.md";
+  const answerFor = async (name, text, query) => {
+    const repo = path.join(temp, name);
+    await mkdir(repo);
+    await writeFile(path.join(repo, file), text);
+    git(repo, "init");
+    git(repo, "add", ".");
+    commit(repo);
+    const indexPath = path.join(temp, `${name}.json`);
+    await core.runRepoIndex({ root: repo, include: [file], outputPath: indexPath });
+    return core.runRepoAnswer({
+      indexPath, repository: "fixture/museum", query, maxSources: 2,
+      contextPacketBudget: { maxTokens: 1000, maxSources: 2, maxRawExcerpts: 2, maxSummarySentences: 1 }
+    });
+  };
+  const selectionQuery = "brass compass gallery";
+  const placement = "Displayed in Room Seven.";
+  const confirmed = `# Confirmed placement\nBrass compass gallery. ${placement}\n`;
+  const draft = "# Draft placard\nBrass compass gallery. Placement is not known.\n";
+  const advisoryQuery = "Which museum label says what the display is advisory";
+  const advisory = "The museum label is advisory.";
+  const hasRaw = (answer, literal) => answer.findings.some((f) =>
+    f.citations.some((citation) => citation.startsWith(file + "#")) && f.text.includes(literal));
+  const hasPacket = (answer, literal) => answer.contextPacket.evidence.some((e) =>
+    e.path === file && typeof e.excerpt === "string" && e.excerpt.includes(literal));
+
+  await t.test("short matching section controls preserve exact evidence", async () => {
+    const single = await answerFor("placement-control", confirmed, selectionQuery);
+    assert.ok(hasRaw(single, placement) && hasPacket(single, placement));
+    const short = await answerFor("excerpt-control", `# Label\n${advisory}\n`, advisoryQuery);
+    assert.ok(hasRaw(short, advisory) && hasPacket(short, advisory));
+  });
+
+  await t.test("a relevant second section in the same file survives a ranking tie", async () => {
+    const answer = await answerFor("selection", draft + confirmed, selectionQuery);
+    const target = `${file}::1`;
+    assert.ok(answer.retrievalHealth.topCandidates.some((candidate) => candidate.chunkId === target),
+      "the relevant second heading must be present in ranked candidates");
+    assert.ok(answer.citations.some((citation) => citation.chunkId === target),
+      "ranked relevant heading was lost during selection");
+    assert.ok(hasRaw(answer, placement), "raw answer omitted the confirmed placement");
+    assert.ok(hasPacket(answer, placement), "context packet omitted the confirmed placement");
+  });
+
+  await t.test("a selected long section retains the answer-bearing literal", async () => {
+    const filler = "Inventory notes are maintained for museum visitors. ".repeat(14);
+    const text = `# Label\nWhich museum label says what the display is being discussed.\n${filler}\n${advisory}\n`;
+    const answer = await answerFor("excerpt", text, advisoryQuery);
+    assert.ok(answer.citations.some((citation) => citation.chunkId === `${file}::0`),
+      "the single relevant section must be selected");
+    assert.ok(answer.findings.every((finding) => finding.text.length <= 320));
+    assert.ok(hasRaw(answer, advisory), "raw excerpt omitted the answer-bearing literal");
+    assert.ok(hasPacket(answer, advisory), "context packet omitted the answer-bearing literal");
+  });
+});
